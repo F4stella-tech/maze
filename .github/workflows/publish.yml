@@ -1,0 +1,63 @@
+name: Publish Maze
+on:
+  push:
+    branches: [publish-v1.1.0]
+    paths: ['.github/workflows/publish.yml']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify each package, signature and version
+        shell: python
+        run: |
+          import json, hashlib, base64, subprocess, zipfile
+          from pathlib import Path
+          packages = Path('packages')
+          out = Path('release')
+          out.mkdir()
+          info = json.loads((packages/'checksums.json').read_text())
+          for rid in ['win-x64','osx-arm64','osx-x64']:
+              item = info[rid]
+              data = b''.join((packages/p).read_bytes() for p in item['chunks'])
+              assert hashlib.sha256(data).hexdigest() == item['sha']
+              starter = out/f'Maze-{rid}.zip'
+              starter.write_bytes(data)
+              base = 'Maze/' if rid=='win-x64' else 'Maze.app/Contents/Resources/'
+              signed = (packages/f'{rid}.txt').read_bytes()
+              header, signature = signed.splitlines()
+              with zipfile.ZipFile(starter) as z:
+                  assert z.testzip() is None
+                  patch = z.read(base+'bundle.zip')
+                  assert hashlib.sha256(patch).hexdigest() == item['update']
+                  assert header == z.read(base+'bundle.txt') == (rid+' 1.1.0 '+item['update']).encode()
+                  pem = z.read(base+'public.pem').replace(b'\r\n',b'\n')
+                  assert hashlib.sha256(pem).hexdigest() == '71243e79c17f5bbc70e4dd1ee596ccb75e032061ecc9aa2e5b5eb4b829645e6b'
+                  Path('key.pem').write_bytes(pem)
+                  Path('signature').write_bytes(base64.b64decode(signature,validate=True))
+                  subprocess.run(['openssl','dgst','-sha256','-verify','key.pem','-signature','signature'],input=header,check=True)
+              (out/f'update-{rid}.zip').write_bytes(patch)
+              (out/f'{rid}.txt').write_bytes(signed)
+              print('Verified',rid)
+      - name: Release the installers and update files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v1.1.0 release/* --latest --target 79eb16b432e3d68fe335cb11f73feea74e3e8a3c --title "Төөрдөг байшин · Maze 1.1.0" --notes-file notes.md
+      - name: Verify the public downloads without signing in
+        run: |
+          for asset in release/*; do
+            name=$(basename "$asset")
+            curl --proto '=https' --proto-redir '=https' -fLsS --retry 4 --retry-all-errors --max-time 90 "https://github.com/F4stella-tech/maze/releases/latest/download/$name" -o check.bin
+            if ! cmp -s check.bin "$asset"; then
+              sleep 10
+              curl -fsSL --proto '=https' --proto-redir '=https' "https://github.com/F4stella-tech/maze/releases/latest/download/$name?version=1.1.0" -o check.bin
+              cmp check.bin "$asset"
+            fi
+            echo "Verified public download $name"
+          done
